@@ -72,6 +72,8 @@ export interface LaunchParams {
 }
 ```
 
+В текущем Meet `session.id` равен identity, который может повторяться для подключений одного пользователя. Уникальность для каждого подключения остаётся целевым требованием. Примеры metadata и атрибутов ниже описывают контракт интеграции; Meet получает имя из `roomOptions.roomName` и данные пользователя из своей сессии.
+
 ## 4. Формирование параметров на Backend платформы
 
 Backend платформы — серверная часть приложения видеоконференций, которая выдаёт LiveKit Access Token и формирует значения из доверенного серверного контекста. Backend плагина — серверная часть конкретного плагина; он может использовать переданный контекст только после собственной проверки авторизации. LiveKit Server — инфраструктурный компонент видеоконференций, а не Backend платформы.
@@ -79,7 +81,7 @@ Backend платформы — серверная часть приложени�
 Backend платформы формирует значения следующим образом:
 
 1. определяет `user.id`, `displayName`, необязательный `photoUrl` и `isGuest` на основании текущей сессии;
-2. получает или создаёт единый `call.id`, который используется как LiveKit `room.name`;
+2. определяет имя комнаты LiveKit для выдачи токена; SID комнаты становится `call.id` после создания комнаты;
 3. определяет `call.name`;
 4. создаёт `session.id` для конкретного участия;
 5. передаёт необходимые значения в LiveKit при подготовке подключения.
@@ -101,7 +103,7 @@ const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
 
 token.addGrant({
   roomJoin: true,
-  room: room.id,
+  room: room.name,
   canPublish: true,
   canSubscribe: true,
   canUpdateOwnMetadata: false
@@ -125,10 +127,11 @@ return {
 
 ## 5. Получение контекста в Host
 
-После подключения к LiveKit Host собирает параметры из `Room` и `LocalParticipant`. Поля LiveKit являются способом доставки контекста до Host: `room.name` даёт `call.id`, metadata комнаты даёт имя звонка, а поля локального участника дают данные пользователя и участия.
+После подключения к LiveKit Host собирает параметры из `Room` и `LocalParticipant`. Поля LiveKit являются способом доставки контекста до Host: `await room.getSid()` даёт `call.id`, metadata комнаты даёт имя звонка, а поля локального участника дают данные пользователя и участия.
 
 ```typescript
-function getLaunchParams(room: Room): LaunchParams {
+async function getLaunchParams(room: Room): Promise<LaunchParams> {
+  const callId = await room.getSid();
   const participant = room.localParticipant;
   const metadata = JSON.parse(room.metadata || '{}') as {
     callName?: string;
@@ -139,7 +142,7 @@ function getLaunchParams(room: Room): LaunchParams {
   const guestFlag = participant.attributes['app.isGuest'];
 
   if (
-    !room.name ||
+    !callId ||
     !metadata.callName ||
     !userId ||
     (guestFlag !== 'true' && guestFlag !== 'false') ||
@@ -149,7 +152,7 @@ function getLaunchParams(room: Room): LaunchParams {
   }
 
   return {
-    call: { id: room.name, name: metadata.callName },
+    call: { id: callId, name: metadata.callName },
     user: {
       id: userId,
       displayName: participant.name ?? '',
@@ -166,7 +169,7 @@ Host сохраняет результат во внутреннем состо�
 ```typescript
 await room.connect(livekitUrl, token);
 
-const launchParams = getLaunchParams(room);
+const launchParams = await getLaunchParams(room);
 pluginContextStore.set(launchParams);
 ```
 
