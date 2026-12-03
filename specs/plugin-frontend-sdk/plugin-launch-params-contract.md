@@ -32,13 +32,15 @@ export interface LaunchParams {
 
 | Путь | Тип | Обязательность | Источник | Описание |
 |---|---|---|---|---|
-| `call.id` | `string` | Да | LiveKit `room.name` и backend платформы | Единый идентификатор звонка и комнаты. |
+| `call.id` | `string` | Да | LiveKit `room.getSid()` | SID комнаты для конкретного звонка; отличается от имени комнаты. |
 | `call.name` | `string` | Да | Room metadata | Отображаемое название звонка/комнаты. |
 | `user.id` | `string` | Да | Серверная сессия пользователя | Идентификатор пользователя платформы. |
 | `user.displayName` | `string` | Да | LiveKit participant name | Имя для отображения. |
 | `user.photoUrl` | `string` | Нет | Серверный профиль пользователя | URL фотографии пользователя. |
 | `user.isGuest` | `boolean` | Да | Серверная сессия пользователя | Признак неавторизованного гостя. |
 | `session.id` | `string` | Да | LiveKit participant identity | Идентификатор конкретного участия. |
+
+В текущем Meet identity может повторяться при подключениях одного пользователя; уникальность `session.id` для каждого участия пока не гарантируется. Следующие правила уникальности — целевое поведение.
 
 ## 3. Правила идентификаторов
 
@@ -79,7 +81,9 @@ export interface LaunchParams {
 
 **LiveKit Server** — инфраструктурный компонент видеоконференций. Он принимает данные подключения и обслуживает комнату, но не является Backend платформы.
 
-Backend платформы формирует значения до выдачи LiveKit Access Token. Клиент не должен самостоятельно задавать `user.id`, `isGuest` или `call.id` для последующей передачи в LaunchParams.
+Backend платформы формирует данные пользователя и подключения. Host получает SID комнаты после подключения; клиент не должен самостоятельно придумывать `user.id`, `isGuest` или `call.id`.
+
+В следующем примере комната уже создана и `room.sid` известен.
 
 ```typescript
 const sessionId = crypto.randomUUID();
@@ -97,7 +101,7 @@ return {
   token: await token.toJwt(),
   sessionId,
   launchContext: {
-    call: { id: room.id, name: room.name },
+    call: { id: room.sid, name: room.displayName },
     user: {
       id: user.id,
       displayName: user.displayName,
@@ -119,7 +123,7 @@ return {
 
 | LiveKit-механизм | Поля |
 |---|---|
-| `room.name` | `call.id` |
+| `await room.getSid()` | `call.id` |
 | `room.metadata` | `call.name` |
 | `participant.identity` | `session.id` |
 | `participant.name` | `user.displayName` |
