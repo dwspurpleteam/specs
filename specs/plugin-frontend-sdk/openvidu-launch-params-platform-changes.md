@@ -8,7 +8,7 @@
 
 | Компонент | Изменение |
 |---|---|
-| Backend платформы | Формировать единый объект `call` и `user.*`, `session.id`, выдавать LiveKit Access Token; `call.id` равен идентификатору комнаты. |
+| Backend платформы | Формировать данные пользователя и участия, выдавать LiveKit Access Token; Host получает SID комнаты после подключения. |
 | Backend плагина | Серверная часть конкретного плагина, реализующая его бизнес-логику и при необходимости принимающая запросы frontend-плагина после собственной проверки авторизации. |
 | LiveKit Server | Инфраструктурный компонент видеоконференций, обслуживающий комнаты и подключения; не является Backend платформы. |
 | Token service | Передавать `session.id`, имя и атрибуты пользователя в LiveKit Access Token. |
@@ -18,11 +18,13 @@
 | Plugin registry | Хранить URL и plugin id без требований к whitelist origin. |
 | Tests/observability | Добавить контрактные тесты, логи ошибок и метрики готовности контекста. |
 
+Ниже приведена целевая модель участия. Текущая реализация Meet может повторно использовать identity для одного пользователя на нескольких подключениях; уникальность `session.id` между подключениями пока не гарантируется.
+
 ## 3. Backend платформы: модель участия
 
 ```typescript
 interface CallParticipantContext {
-  callId: string;
+  roomName: string;
   callName: string;
   userId: string;
   displayName: string;
@@ -38,7 +40,7 @@ interface CallParticipantContext {
 - `sessionId` создаётся Backend платформы для нового участия;
 - `sessionId` переиспользуется только при восстановлении того же участия;
 - разные устройства одного пользователя получают разные `sessionId`;
-- `callId` стабилен для одного звонка и одновременно является `room.name` в LiveKit.
+- `roomName` используется для подключения; `call.id` — SID созданной комнаты и может отличаться от её имени.
 - `call` является единым источником информации о звонке для LaunchParams.
 
 ## 4. Backend платформы: LiveKit Access Token
@@ -56,7 +58,7 @@ const token = new AccessToken(API_KEY, API_SECRET, {
 
 token.addGrant({
   roomJoin: true,
-  room: context.callId,
+  room: context.roomName,
   canPublish: true,
   canSubscribe: true,
   canUpdateOwnMetadata: false
@@ -71,7 +73,7 @@ token.addGrant({
 
 ```typescript
 await roomService.createRoom({
-  name: context.callId,
+  name: context.roomName,
   metadata: JSON.stringify({
     callName: context.callName
   })
@@ -106,7 +108,7 @@ interface JoinCallResponseWithContext extends JoinCallResponse {
 
 После `room.connect()` Host должен:
 
-1. прочитать `room.name` и `room.metadata`;
+1. получить SID через `await room.getSid()` и прочитать `room.metadata`;
 2. прочитать `localParticipant.identity`, `name` и `attributes`;
 3. преобразовать значения к типам контракта;
 4. отклонить неполный контекст;
@@ -116,7 +118,7 @@ interface JoinCallResponseWithContext extends JoinCallResponse {
 ```typescript
 await room.connect(livekitUrl, token);
 
-const launchParams = getLaunchParams(room);
+const launchParams = await getLaunchParams(room);
 callStore.setLaunchParams(launchParams);
 ```
 
