@@ -1,4 +1,6 @@
-# Спецификация Frontend SDK
+# Frontend Plugin SDK — спецификация v2.0
+
+[Структура SDK](plugin-frontend-sdk-structure.md) · [Контракт LaunchParams](plugin-launch-params-contract.md)
 
 Версия SDK — 0.2.0. Версия протокола запуска — 2.
 
