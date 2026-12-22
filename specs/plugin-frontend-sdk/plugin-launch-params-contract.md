@@ -4,16 +4,14 @@
 
 Контракт определяет структуру LaunchParams, правила формирования контекста на Backend платформы, его хранение в Host и обмен между Host и plugin UI.
 
-Контракт предназначен для первичной инициализации плагина. Он не является механизмом аутентификации или криптографического доказательства.
-
-В текущем контракте отсутствуют `sign`, JWT, ключи, подписи, сроки действия подписей и проверка подписи.
+В [спецификации v2.0](plugin-frontend-sdk-spec-v2.0.md) один метод `getLaunchParams()` обслуживает оба режима. Базовые поля предназначены для интерфейса. В расширенном режиме сервер плагина проверяет предъявленный токен и полномочия пользователя.
 
 ## 2. Модель данных
 
 ```typescript
 export interface LaunchParams {
   call: {
-    /** Идентификатор конкретного запуска звонка платформы. */
+    /** Идентификатор текущего звонка. */
     id: string;
     /** Отображаемое название звонка/комнаты. */
     name: string;
@@ -32,15 +30,32 @@ export interface LaunchParams {
 
 | Путь | Тип | Обязательность | Источник | Описание |
 |---|---|---|---|---|
-| `call.id` | `string` | Да | LiveKit `room.getSid()` | SID комнаты для конкретного звонка; отличается от имени комнаты. |
-| `call.name` | `string` | Да | Room metadata | Отображаемое название звонка/комнаты. |
+| `call.id` | `string` | Да | Данные звонка | Идентификатор текущего звонка. |
+| `call.name` | `string` | Да | Данные звонка | Отображаемое название звонка/комнаты. |
 | `user.id` | `string` | Да | Серверная сессия пользователя | Идентификатор пользователя платформы. |
-| `user.displayName` | `string` | Да | LiveKit participant name | Имя для отображения. |
+| `user.displayName` | `string` | Да | Данные участника | Имя для отображения. |
 | `user.photoUrl` | `string` | Нет | Серверный профиль пользователя | URL фотографии пользователя. |
 | `user.isGuest` | `boolean` | Да | Серверная сессия пользователя | Признак неавторизованного гостя. |
-| `session.id` | `string` | Да | LiveKit participant identity | Идентификатор конкретного участия. |
+| `session.id` | `string` | Да | Сессия участника | Идентификатор конкретного участия. |
 
-В текущем Meet identity может повторяться при подключениях одного пользователя; уникальность `session.id` для каждого участия пока не гарантируется. Следующие правила уникальности — целевое поведение.
+Расширенный ответ содержит все поля `LaunchParams` и дополнительные поля на верхнем уровне.
+
+```typescript
+export interface SecureLaunchParams extends LaunchParams {
+  schemaVersion: 2;
+  pluginId: string;
+  activationId: string;
+  roomId: string;
+  runtimeCallId: string;
+  subjectId: string;
+  identity: { kind: 'account' | 'personal-member' | 'session'; identified: boolean };
+  platformRole: string;
+  platformPermissions: Readonly<Record<string, boolean>>;
+  apiBaseUrl: string;
+  accessToken: string;
+  expiresAt: string;
+}
+```
 
 ## 3. Правила идентификаторов
 
@@ -49,9 +64,8 @@ export interface LaunchParams {
 - Параллельные подключения одного пользователя должны иметь разные `session.id`.
 - Временный reconnect должен сохранять `session.id`, если это продолжение того же участия.
 - Новое независимое участие получает новый `session.id`.
-- `call` является единственным источником информации о звонке в LaunchParams.
-- `call.id` общий для участников одного запуска звонка. OpenVidu передаёт SID LiveKit-комнаты, Jitsi передаёт meetingId.
-- Отдельный объект `room` в LaunchParams не используется, чтобы не дублировать информацию о звонке.
+- `call.id` общий для всех участников звонка. В расширенном ответе он совпадает с `runtimeCallId`. Идентификатор комнаты `roomId` может сохраняться между звонками.
+- `activationId` — UUID запуска плагина. Серверный субъект `subjectId` может отличаться от `user.id`.
 
 ## 4. Пример JSON
 
@@ -75,171 +89,54 @@ export interface LaunchParams {
 
 ## 5. Компоненты и формирование контекста
 
-**Backend платформы** — серверная часть приложения видеоконференций, отвечающая за подключение пользователя к звонку, подготовку данных участия и выдачу LiveKit Access Token. Именно он определяет `user.id`, `session.id` и данные звонка и передаёт соответствующую информацию в LiveKit.
+Платформа определяет параметры звонка и подключения. Хост сопоставляет их с полями контракта, проверяет полноту и согласованность. При выходе участника хост очищает контекст.
 
-**Backend плагина** — серверная часть конкретного плагина, реализующая его бизнес-логику. При необходимости она принимает запросы frontend-плагина и использует переданный контекст после надлежащей проверки авторизации.
+## 6. Передача контекста плагину
 
-**LiveKit Server** — инфраструктурный компонент видеоконференций. Он принимает данные подключения и обслуживает комнату, но не является Backend платформы.
+SDK отправляет запрос родительскому окну через `postMessage`, передавая один порт нового `MessageChannel`. При расширенном запуске SDK указывает точный доверенный `hostOrigin`. Базовый запрос без секретов допускает `*`. Хост проверяет источник и отвечает только через переданный порт.
 
-Backend платформы формирует данные пользователя и подключения. Host получает SID комнаты после подключения; клиент не должен самостоятельно придумывать `user.id`, `isGuest` или `call.id`.
-
-В следующем примере комната уже создана и `room.sid` известен.
+## 7. Формат сообщений
 
 ```typescript
-const sessionId = crypto.randomUUID();
-
-const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
-  identity: sessionId,
-  name: user.displayName,
-  attributes: {
-    'app.userId': user.id,
-    'app.isGuest': String(user.isGuest)
-  }
-});
-
-return {
-  token: await token.toJwt(),
-  sessionId,
-  launchContext: {
-    call: { id: room.sid, name: room.displayName },
-    user: {
-      id: user.id,
-      displayName: user.displayName,
-      ...(user.photoUrl ? { photoUrl: user.photoUrl } : {}),
-      isGuest: user.isGuest
-    },
-    session: { id: sessionId }
-  }
-};
-```
-
-Рекомендуется использовать один источник истины: значения в `launchContext` и данные, передаваемые в LiveKit, должны быть сформированы из одного серверного объекта участия.
-
-## 6. Передача контекста через LiveKit
-
-Под передачей контекста через LiveKit здесь понимается использование полей уже существующего подключения, а не отдельный сетевой протокол Frontend SDK. Backend платформы формирует данные пользователя и звонка при подготовке подключения и помещает их в соответствующие поля LiveKit. После подключения Host считывает эти поля и преобразует их в публичный объект `LaunchParams`.
-
-Минимальное размещение полей:
-
-| LiveKit-механизм | Поля |
-|---|---|
-| `await room.getSid()` | `call.id` |
-| `room.metadata` | `call.name` |
-| `participant.identity` | `session.id` |
-| `participant.name` | `user.displayName` |
-| `participant.attributes` | `user.id`, `user.photoUrl`, `user.isGuest` |
-
-`callName` — ключ внутри `room.metadata`, а `call.name` — поле публичного объекта `LaunchParams`. Host преобразует значение `room.metadata.callName` в `LaunchParams.call.name`:
-
-```text
-room.metadata.callName = "Команда разработки"
-→ launchParams.call.name = "Команда разработки"
-```
-
-Пример metadata комнаты:
-
-```json
-{
-  "callName": "Команда разработки"
+interface Envelope {
+  schemaVersion: 2;
+  requestId: string;
+  nonce: string;
 }
-```
 
-Host собирает финальный объект после успешного `room.connect()` и валидирует обязательные поля до сохранения.
-
-## 7. Контракт postMessage
-
-### Запрос
-
-```typescript
-interface GetLaunchParamsMessage {
+type GetLaunchParamsMessage = Envelope & {
   type: 'PluginGetLaunchParams';
-  requestId: string;
-}
-```
+} & (
+  | { activationId?: never; documentNonce?: never }
+  | { activationId: string; documentNonce?: string }
+);
 
-Пример:
-
-```json
-{
-  "type": "PluginGetLaunchParams",
-  "requestId": "request-001"
-}
-```
-
-### Успешный ответ
-
-```typescript
-interface LaunchParamsResultMessage {
+interface LaunchParamsResultMessage extends Envelope {
   type: 'PluginGetLaunchParamsResult';
-  requestId: string;
-  data: LaunchParams;
+  data: LaunchParams | SecureLaunchParams;
 }
-```
 
-### Ответ с ошибкой
-
-```typescript
-interface LaunchParamsErrorMessage {
+interface LaunchParamsErrorMessage extends Envelope {
   type: 'PluginGetLaunchParamsError';
-  requestId: string;
   error: {
-    code: 'LAUNCH_CONTEXT_NOT_READY' | 'INVALID_REQUEST';
-    message: string;
+    code: 'INVALID_REQUEST' | 'CONTEXT_NOT_READY' | 'UNSUPPORTED_PROTOCOL'
+        | 'ACCESS_DENIED' | 'HOST_UNAVAILABLE';
   };
 }
 ```
 
-### Правила доставки
-
-- Plugin UI отправляет сообщение в `window.parent`.
-- Plugin UI отправляет запрос в `window.parent` без проверки origin.
-- Host отправляет ответ в `iframe.contentWindow` с `targetOrigin: '*'`.
-- Ответ содержит тот же `requestId`, что и запрос.
-- Проверка `event.origin` в текущем контракте не выполняется.
-
-Пример:
-
-```typescript
-const requestId = crypto.randomUUID();
-
-window.parent.postMessage(
-  { type: 'PluginGetLaunchParams', requestId },
-  '*'
-);
-```
+Для каждого вызова SDK генерирует `requestId` и `nonce` независимо из 32 случайных байт каждый, в base64url без дополнения. Ответ повторяет оба значения. Если хост требует подтверждения документа, SDK передаёт значение `documentNonce` из метатега `plugin-document-nonce`. Хост проверяет его до выдачи токена.
 
 ## 8. Жизненный цикл
 
-1. Backend платформы определяет пользователя, звонок, комнату и участие.
-2. Backend платформы создаёт LiveKit Access Token с `session.id` и атрибутами участника.
-3. Host подключается к комнате.
-4. Host получает metadata комнаты и данные локального участника.
-5. Host создаёт и сохраняет LaunchParams.
-6. Plugin UI открывается в iframe.
-7. SDK запрашивает LaunchParams через `postMessage`.
-8. Host возвращает сохранённый объект.
-9. При выходе из звонка Host удаляет LaunchParams.
+1. Хост открывает интерфейс плагина в iframe.
+2. Плагин создаёт клиент и вызывает `getLaunchParams()`.
+3. Хост возвращает базовые поля либо расширенный ответ после проверки доступа.
+4. SDK проверяет версию, идентификаторы и данные, затем закрывает порт.
+5. Для обновления токена плагин повторяет вызов на том же клиенте. При завершении работы вызывает `destroy()`.
 
 ## 9. Ошибки и ограничения
 
-Host возвращает `LAUNCH_CONTEXT_NOT_READY`, если участник ещё не подключён или обязательная metadata отсутствует. Пустые значения не подставляются.
+Если обязательные данные временно недоступны, хост возвращает `CONTEXT_NOT_READY`. SDK передаёт причину в `PluginSdkError.hostCode`. При отказе в расширенном запуске SDK не запрашивает базовый ответ автоматически.
 
-LaunchParams отражает состояние на момент подключения и не заменяет отдельный API для получения актуальных данных звонка или пользователя.
-
-## 10. Источники данных в Jitsi Meet
-
-Веб-клиент Jitsi формирует тот же объект LaunchParams из ответа серверного модуля Prosody. `call.id` содержит meetingId конкретного запуска MUC, `call.name` содержит имя комнаты, а `session.id` содержит endpoint ID участника из ресурса его occupant JID. Сервер берёт данные пользователя из профиля текущей XMPP-сессии. Для анонимного гостя идентификатором пользователя служит endpoint ID, а отображаемое имя берётся из presence. LaunchParams не содержит секрет активации плагина или токен звонка.
-
-Модератор создаёт общую для звонка активацию через Plugin Manager. При состоянии ACTIVE каждый участник получает собственный iframe с адресом зафиксированной версии плагина. Jitsi добавляет `callId` к URL плагина и отвечает на `PluginGetLaunchParams` только зарегистрированному iframe с непрозрачным origin. Открепление, перемещение и сворачивание карточки сохраняют этот iframe.
-
-Результаты StreamAPI поступают из MUC в адресованный браузер. Host сверяет meetingId, проверяет отправителя и направляет сообщение только iframe соответствующей активации.
-
-```typescript
-interface JitsiPluginEvent {
-  type: 'plugin.event.v1';
-  activationId: string;
-  callId: string;
-  name: string;
-  data: string;
-}
-```
+Токен хранится в памяти и передаётся только в заголовке Authorization доверенного API. При изменении привязки или истечении срока действия SDK отклоняет ответ. См. [структуру SDK и обработку ошибок](plugin-frontend-sdk-structure.md).

@@ -4,9 +4,7 @@
 
 Документ описывает внутреннюю структуру SDK, публичные функции, используемые домены и примеры интеграции frontend-плагина с Host.
 
-SDK предназначен для frontend-плагинов и работает внутри plugin UI, размещённого в `iframe`. Он запрашивает у Host контекст текущего звонка через `window.postMessage`. Host реализует принимающую сторону этого обмена, но не использует SDK как потребитель `LaunchParams`.
-
-SDK не получает LaunchParams напрямую из Backend платформы и не содержит криптографической авторизации, JWT или проверки подписей.
+[Спецификация v2.0](plugin-frontend-sdk-spec-v2.0.md) описывает оба режима. SDK работает в iframe плагина. Хост получает данные от платформы и отвечает через выделенный порт. Формат запроса и ответа приведён в [контракте LaunchParams](plugin-launch-params-contract.md).
 
 ## 2. Термины и домены
 
@@ -16,11 +14,13 @@ SDK не получает LaunchParams напрямую из Backend платф�
 | Plugin SDK | Клиентская библиотека, формирующая запросы и принимающая ответы Host. |
 | Host | Frontend приложения видеоконференций, внутри которого открывается интерфейс плагина (`iframe`). Host располагает контекстом текущего звонка, взаимодействует с платформой и передаёт необходимые данные frontend-плагина. В этом документе `Host` и `Host Frontend` обозначают один и тот же компонент; далее используется название `Host`. |
 | LaunchParams | Параметры запуска frontend-плагина, содержащие контекст текущего звонка, пользователя и его конкретного участия в звонке. Платформа формирует их, передаёт в Host, а frontend-плагин получает через SDK. Это контекст UI, а не подтверждение личности или полномочий. |
-| Call | Единая модель информации о звонке в LaunchParams. `call.id` содержит SID LiveKit-комнаты для конкретного звонка. |
-| Room | Техническая LiveKit-комната. Её SID передаётся как `call.id`; имя комнаты может отличаться от SID. |
+| SecureLaunchParams | Базовые параметры и подтверждённый контекст запуска с токеном API плагина. |
+| Call | Текущий звонок с общим для всех участников `call.id`. |
+| Room | Комната, в которой могут последовательно проходить разные звонки. |
+
 | User | Пользователь платформы; идентифицируется `user.id`. |
 | Session | Конкретное участие пользователя в звонке; идентифицируется `session.id`. |
-| Window bridge | Канал обмена между iframe и Host через `postMessage`. Проверка origin в текущем контракте не выполняется. |
+| Window bridge | Передаёт порт через `postMessage` и принимает ответ через `MessageChannel`. |
 
 ## 3. Структура пакета
 
@@ -31,12 +31,14 @@ plugin-frontend-sdk/
 ├── src/
 │   ├── index.ts          # публичная точка входа
 │   ├── sdk.ts            # init и жизненный цикл SDK
-│   ├── bridge.ts         # request/response через postMessage
-│   ├── messages.ts       # типы сообщений и коды ошибок
+│   ├── bridge.ts         # жизненный цикл портов MessageChannel
+│   ├── secure-launch.ts  # типы сообщений и проверка протокола v2
 │   ├── types.ts          # LaunchParams и публичные типы
-│   ├── validation.ts     # проверка формы ответа
+│   └── validation.ts     # проверка формы ответа
 └── test/
     ├── bridge.test.ts
+    ├── secure-bridge.test.ts
+    ├── secure-launch.test.ts
     ├── validation.test.ts
     └── sdk.test.ts
 ```
@@ -45,54 +47,44 @@ plugin-frontend-sdk/
 
 ```typescript
 export interface PluginSdkOptions {
-  /** Максимальное время ожидания ответа, по умолчанию 5000 мс. */
   timeoutMs?: number;
-  /** Опциональный объект окна для тестирования. */
   window?: Window;
+  hostOrigin?: string;
+  activationId?: string;
+  pluginId?: string;
 }
 
-export interface PluginSdk {
-  getLaunchParams(): Promise<LaunchParams>;
+export type SecureOptions = PluginSdkOptions &
+  Required<Pick<PluginSdkOptions, 'activationId' | 'pluginId' | 'hostOrigin'>>;
+
+export interface PluginSdk<T extends LaunchParams = LaunchParams> {
+  getLaunchParams(): Promise<T>;
   destroy(): void;
 }
 
-export function init(options: PluginSdkOptions): PluginSdk;
+export declare function init(options: SecureOptions): PluginSdk<SecureLaunchParams>;
+export declare function init(options?: PluginSdkOptions): PluginSdk;
 ```
 
 ### `init(options)`
 
-Создаёт экземпляр SDK. SDK не принимает и не проверяет origin конфигурации.
+`init()` создаёт клиент базового режима. Для расширенного режима задайте вместе `hostOrigin`, `activationId` и `pluginId`. Неполная конфигурация приводит к ошибке при запросе. В обоих режимах доступны таймаут `timeoutMs` и подмена окна `window` для тестов.
 
 ### `getLaunchParams()`
 
 Отправляет Host сообщение `PluginGetLaunchParams` и возвращает Promise с проверенными LaunchParams.
 
-Поведение:
-
-- каждый вызов получает новый `requestId`;
-- ответы принимаются по типу сообщения и совпадению `requestId`;
-- ответ должен иметь тот же `requestId`;
-- тайм-аут завершается ошибкой `HOST_RESPONSE_TIMEOUT`;
-- ошибка Host преобразуется в `PluginSdkError`.
+Каждый вызов создаёт новый порт и независимые `requestId` и `nonce`. Таймаут по умолчанию составляет 5000 мс. Ошибка хоста преобразуется в `PluginSdkError` с кодом `HOST_ERROR`. Повторный расширенный запрос получает новый токен.
 
 ### `destroy()`
 
-Удаляет обработчик `message` и завершает ожидающие запросы. Вызывается при размонтировании plugin UI.
+Закрывает порты, отклоняет ожидающие запросы и запрещает новые. Вызывается при размонтировании интерфейса плагина.
 
 ## 5. Внутренние модули
 
 ### `bridge.ts`
 
-Отвечает за обмен сообщениями между plugin UI и Host:
-
-```typescript
-interface Bridge {
-  request<TResponse>(message: unknown): Promise<TResponse>;
-  destroy(): void;
-}
-```
-
-Bridge не знает бизнес-смысл LaunchParams. Он сопоставляет `requestId` и направляет ответ нужному Promise. Проверка `event.origin` в текущем контракте не выполняется.
+Передаёт порт родительскому окну и завершает каждый запрос при ответе, ошибке или таймауте. Для расширенного режима проверяет точный HTTPS origin хоста, ожидаемый плагин, срок действия токена и неизменность привязки при обновлении.
 
 ### `validation.ts`
 
@@ -104,13 +96,13 @@ function parseLaunchParams(value: unknown): LaunchParams;
 
 Проверка формы не является проверкой подлинности. SDK использует данные как контекст запуска.
 
-### `messages.ts`
+### `secure-launch.ts`
 
 ```typescript
-export const MESSAGE_TYPES = {
-  getLaunchParams: 'PluginGetLaunchParams',
-  launchParamsResult: 'PluginGetLaunchParamsResult',
-  launchParamsError: 'PluginGetLaunchParamsError'
+export const SECURE_LAUNCH_MESSAGE_TYPES = {
+  request: 'PluginGetLaunchParams',
+  result: 'PluginGetLaunchParamsResult',
+  error: 'PluginGetLaunchParamsError'
 } as const;
 ```
 
@@ -119,77 +111,65 @@ export const MESSAGE_TYPES = {
 ```typescript
 type PluginSdkErrorCode =
   | 'INVALID_OPTIONS'
+  | 'UNSUPPORTED_HOST'
   | 'HOST_RESPONSE_TIMEOUT'
   | 'HOST_ERROR'
   | 'INVALID_RESPONSE'
   | 'SDK_DESTROYED';
 
-class PluginSdkError extends Error {
-  constructor(
-    public readonly code: PluginSdkErrorCode,
-    message: string
-  ) {
-    super(message);
-  }
+declare class PluginSdkError extends Error {
+  readonly code: PluginSdkErrorCode;
+  readonly hostCode?: string;
+  readonly hostMessage?: string;
 }
 ```
 
-SDK не должен автоматически повторять запросы без явной настройки: повтор может создать несколько активных запросов и усложнить диагностику.
+SDK не повторяет запрос автоматически. Решение о повторе принимает плагин.
 
 ## 7. Пример использования
 
 LaunchParams нужны плагину, чтобы понимать, в рамках какого звонка и для какого пользователя открыт его интерфейс. `user.id` идентифицирует пользователя, а `session.id` отличает конкретное участие, например подключения одного пользователя с нескольких устройств. Плагин может использовать эти идентификаторы в UI и, если это нужно его бизнес-логике, передавать их в запросах к Backend плагина. Backend плагина не должен доверять идентификаторам из браузера без собственной проверки авторизации.
 
-Например, в плагине-квизе несколько участников одного звонка открывают интерфейс одновременно. Получив через SDK `call.id`, `user.id` и `session.id`, каждый экземпляр понимает, к какому звонку и участию относятся вопросы и результаты. Backend квиза может использовать эти идентификаторы для поиска результатов и формирования персонализированного ответа; сами идентификаторы не доказывают полномочия пользователя.
+Пример для React с очисткой при размонтировании
 
 ```typescript
-import { init } from '@company/plugin-frontend-sdk';
+import { useEffect, useState } from 'react';
+import { init, type LaunchParams } from '@dwspurpleteam/plugin-frontend-sdk';
 
-const sdk = init({
-});
+export function useLaunchParams() {
+  const [params, setParams] = useState<LaunchParams>();
+  const [failed, setFailed] = useState(false);
 
-const params = await sdk.getLaunchParams();
+  useEffect(() => {
+    const sdk = init();
+    let active = true;
+    sdk.getLaunchParams().then(
+      result => { if (active) setParams(result); },
+      () => { if (active) setFailed(true); }
+    );
+    return () => {
+      active = false;
+      sdk.destroy();
+    };
+  }, []);
 
-console.log(params.call.name);
-console.log(params.call.id);
-console.log(params.user.displayName);
-console.log(params.session.id);
+  return { params, failed };
+}
 ```
 
-В React:
-
-```typescript
-useEffect(() => {
-  const sdk = init({
-  });
-
-  sdk.getLaunchParams()
-    .then(setLaunchParams)
-    .catch(setError);
-
-  return () => sdk.destroy();
-}, []);
-```
+Пример обращения к API с обновлением токена приведён в [спецификации v2.0](plugin-frontend-sdk-spec-v2.0.md).
 
 ## 8. Требования к Host
 
-Host должен:
-
-1. отвечать на запросы, поступающие от plugin iframe;
-2. использовать `targetOrigin: '*'`, поскольку проверка origin в текущем контракте не выполняется;
-3. не изменять LaunchParams между запросом и ответом;
-4. возвращать ошибку, если контекст звонка ещё не готов;
-5. очищать сохранённый контекст при выходе из звонка.
+1. Проверить окно отправителя, версию запроса и наличие одного порта.
+2. Собрать данные одного подключения. Для расширенного режима дополнительно проверить документ, активацию и доступ пользователя.
+3. Вернуть результат или код ошибки через полученный порт, сохранив оба идентификатора запроса.
+4. Закрыть порт. Отбросить устаревшие ответы при смене подключения или навигации.
 
 ## 9. Тестирование
 
-Минимальные тесты:
-
-- успешный запрос и ответ с совпадающим `requestId`;
-- обработка сообщения независимо от его origin;
-- игнорирование ответа с другим `requestId`;
-- тайм-аут при отсутствии ответа;
-- обработка `PluginGetLaunchParamsError`;
-- отказ при неполном LaunchParams;
-- удаление обработчика после `destroy()`;
-- два параллельных вызова `getLaunchParams()` с разными `requestId`.
+- Базовый и расширенный запуск, обновление токена.
+- Два параллельных запроса с ответами в обратном порядке.
+- Игнорирование ответа через окно и отклонение неверных `requestId`, `nonce` и версии.
+- Ошибка хоста, таймаут, неполные данные и просроченный токен.
+- Отмена ожидающих запросов и запрет новых после `destroy()`.
